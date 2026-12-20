@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/" />
+  <Folder Name="/tests/">
+    <Project Path="tests/QuickEncode.Tests/QuickEncode.Tests.csproj" />
+  </Folder>
+  <Project Path="src/QuickEncode/QuickEncode.csproj" />
+</Solution>
