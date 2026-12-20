@@ -8,12 +8,20 @@
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- Also the icon of every window, and of the Explorer menu. -->
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <!-- WPF0001: ThemeMode is experimental on .NET 10. WFO0003: WPF needs the DPI setting in the manifest. -->
     <NoWarn>$(NoWarn);WPF0001;WFO0003</NoWarn>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- For the tray icon. -->
+    <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
+    <InternalsVisibleTo Include="QuickEncode.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- Both clash with WPF names. -->

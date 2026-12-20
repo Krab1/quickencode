@@ -21,11 +21,11 @@ internal sealed partial class App
     // An answer that was promised (asked by click, or said yes to) is not lost to the idle exit.
     private bool UpdateHoldsExit => _boxes > 0 || _installing || _approved || (_askedByHand && _update is not null);
 
-    private bool AnyWindowSeen => WindowSeen || _settingsWindow is
+    private bool AnyWindowSeen => _pendingCuts > 0 || _cuts.Count > 0 || WindowSeen || _settingsWindow is
         { WindowState: not WindowState.Minimized, Owner: null or { WindowState: not WindowState.Minimized } };
 
     // A hidden one-off run (stealth right-click) never checks.
-    private bool MayCheckByItself => _resident || _main.IsVisible || _settingsWindow is not null;
+    private bool MayCheckByItself => _resident || MainVisible || _settingsWindow is not null;
 
     private void StartUpdates()
     {
@@ -36,12 +36,9 @@ internal sealed partial class App
             ContinueUpdate();
         };
         _updateTimer.Start();
-        _main.IsVisibleChanged += (_, _) =>
+        _queue.Drained += () =>
         {
-            if (_main.IsVisible) AutoCheck();
-        };
-        _main.QueueFinished += () =>
-        {
+            if (_closing.IsCancellationRequested) return;
             if (WindowSeen) Dispatcher.BeginInvoke(ContinueUpdate);
             else
             {
@@ -60,6 +57,7 @@ internal sealed partial class App
     /// <summary>A click always gets an answer; an automatic check says nothing unless there is an update.</summary>
     private async Task CheckAsync(bool byHand)
     {
+        if (Profile.IsTest) return;
         if (_installing) // the update in hand is the answer
         {
             if (byHand)
@@ -72,21 +70,20 @@ internal sealed partial class App
         if (_checking) return;
         _checking = true;
         _settings.LastUpdateCheck = DateTimeOffset.UtcNow;
-        try { SettingsStore.Save(_settings); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        SaveSettings();
 
-        var (status, release) = await Updater.CheckAsync(_main.ClosingToken);
+        var (status, release) = await Updater.CheckAsync(ClosingToken);
 
         _checking = false;
         byHand = _checkByHand;
         _checkByHand = false;
-        if (_main.ClosingToken.IsCancellationRequested) return;
+        if (ClosingToken.IsCancellationRequested) return;
 
         if (release is not null && UpdateLogic.IsNewer(release.Version, Updater.Current))
         {
             _update = release;
             _askedByHand = byHand;
-            if (byHand && _main.Busy)
+            if (byHand && Busy)
                 Say($"QuickEncode {release.Version} is available. It will be "
                     + (_settings.AutoInstallUpdates ? "installed" : "offered") + " when encoding finishes.");
             else ContinueUpdate();
@@ -106,7 +103,7 @@ internal sealed partial class App
 
     private async void ContinueUpdate()
     {
-        if (_update is not { } release || _installing || _main.Busy || _main.ClosingToken.IsCancellationRequested) return;
+        if (_update is not { } release || _installing || Busy || ClosingToken.IsCancellationRequested) return;
         // A one-off run whose window was closed asks nothing; it is about to exit.
         if (!_approved && !_askedByHand && !MayCheckByItself) return;
         if (!_approved && !_askedByHand)
@@ -115,7 +112,7 @@ internal sealed partial class App
             {
                 if (AnyWindowSeen) return; // no restart under someone's eyes without a yes
             }
-            else if (!_main.IsVisible && _settingsWindow is null)
+            else if (!MainVisible && _settingsWindow is null)
             {
                 // No window to ask in: say so once, without holding anything up. Clicking opens the question.
                 if (_offered != release)
@@ -145,14 +142,14 @@ internal sealed partial class App
             }
 
             var exe = Environment.ProcessPath!;
-            await Updater.DownloadAsync(release, exe, _main.ClosingToken);
+            await Updater.DownloadAsync(release, exe, ClosingToken);
             // Files arrived, Exit was chosen or (without a yes) a window opened meanwhile: a later tick
             // or the queue's end brings us back.
-            if (_main.Busy || _main.ClosingToken.IsCancellationRequested || (!_approved && AnyWindowSeen)) return;
+            if (Busy || ClosingToken.IsCancellationRequested || (!_approved && AnyWindowSeen)) return;
 
             // No await from here to the exit: no handoff can slip in, and later ones are refused,
             // so their senders retry until the new instance takes them.
-            var hidden = !(_main.IsVisible || _settingsWindow is not null);
+            var hidden = !(MainVisible || _settingsWindow is not null);
             Updater.Install(exe, relaunch: _resident || !hidden, hidden, transient: !_resident);
             _update = null;
             _approved = false;
@@ -160,7 +157,8 @@ internal sealed partial class App
         }
         catch (Exception e)
         {
-            var tell = (_approved || _askedByHand) && !_main.ClosingToken.IsCancellationRequested;
+            Log.Write("update", e);
+            var tell = (_approved || _askedByHand) && !ClosingToken.IsCancellationRequested;
             _update = null;
             _approved = false;
             if (tell)
@@ -189,7 +187,7 @@ internal sealed partial class App
     // Enter must mean No. The button, icon and result values match WPF's.
     private MessageBoxResult Box(string text, MessageBoxButton buttons, MessageBoxImage image)
     {
-        var owner = _settingsWindow ?? (Window?)(_main.IsVisible ? _main : null);
+        var owner = _settingsWindow ?? (Window?)(MainVisible ? _main : null);
         if (owner?.Owner is { } parent) Bring(parent);
         if (owner is not null) Bring(owner); // a box owned by a minimized window is invisible
         _boxes++;

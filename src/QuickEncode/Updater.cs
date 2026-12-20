@@ -41,6 +41,7 @@ public static class Updater
         }
         catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException)
         {
+            Log.Write("update check", e);
             return (CheckStatus.Offline, null);
         }
     }
@@ -137,7 +138,11 @@ public static class Updater
             using var file = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
             return true;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Write("folder not writable", e);
+            return false;
+        }
     }
 
     /// <summary>Removes what an earlier update left behind.</summary>
@@ -151,6 +156,6 @@ public static class Updater
     {
         // Still in use, or a read-only folder: the next start tries again.
         try { File.Delete(path); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Write("update cleanup", e); }
     }
 }

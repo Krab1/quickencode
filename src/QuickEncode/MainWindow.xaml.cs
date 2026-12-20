@@ -1,251 +1,274 @@
-using System.Collections.ObjectModel;
-using System.ComponentModel;
+using System.Diagnostics;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 
 namespace QuickEncode;
 
-internal enum RowState { Waiting, Encoding, Done, Failed, Canceled }
-
-internal sealed class JobRow(string path, Preset preset) : INotifyPropertyChanged
-{
-    public string FullPath { get; } = path;
-    public string Name { get; } = System.IO.Path.GetFileName(path) is { Length: > 0 } name ? name : path;
-    public Preset Preset { get; } = preset;
-    public RowState State { get; private set; } = RowState.Waiting;
-    public string Status { get; private set; } = "Waiting";
-    public string Detail { get; private set; } = path;
-    public double Percent { get; private set; }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-
-    public override string ToString() => $"{Name}, {Status}"; // what a screen reader calls the row
-
-    public void Set(RowState state, string status, string? detail = null, double percent = 0)
-    {
-        (State, Status, Detail, Percent) = (state, status, detail ?? FullPath, percent);
-        PropertyChanged?.Invoke(this, new(null)); // all properties
-    }
-}
-
-/// <summary>The window and the encode queue. It outlives being closed: closing only hides it.</summary>
+/// <summary>A view of the queue. Made when it is to be seen, closed for good by the X: the queue lives on.</summary>
 internal partial class MainWindow : Window
 {
-    private sealed record Job(string Path, Preset Preset, JobRow Row);
+    private readonly EncodeQueue _queue;
+    private readonly Func<string?> _findFfmpeg;
+    private readonly Func<EncodeRequest, bool> _submit;
+    private readonly Thumbnails _thumbnails;
+    private bool _canEncode;
+    private Job? _shown; // scrolled to
+    private readonly Action<string[]> _add;
+    private readonly Action<string, Action?> _openCut;
+    private readonly Func<SingleDrop> _getDrop;
+    private readonly Action<SingleDrop> _setDrop;
 
-    private readonly Encoder? _encoder;
-    private readonly ObservableCollection<JobRow> _rows = [];
-    private readonly Queue<Job> _pending = new();
-    private Job? _current;
-    private CancellationTokenSource _cancel = new();
-    private Task _encoding = Task.CompletedTask;
-    private bool _running;
-    private bool _closing;
-    private bool _asking;
-    private readonly CancellationTokenSource _closingSource = new();
-    private double _percent; // of the current file
-
-    public MainWindow()
+    public MainWindow(EncodeQueue queue, Preset preset, Func<string?> findFfmpeg, Action<string[]> add,
+        Func<EncodeRequest, bool> submit, Action<Preset> presetChosen, Action<SettingsPage?> openSettings,
+        Action<string, Action?> openCut, Func<SingleDrop> getDrop, Action<SingleDrop> setDrop)
     {
-        _encoder = FfmpegLocator.Find() is { } tools ? new Encoder(tools.Ffmpeg, tools.Ffprobe) : null;
-
+        (_queue, _findFfmpeg, _submit) = (queue, findFfmpeg, submit);
+        (_add, _openCut, _getDrop, _setDrop) = (add, openCut, getDrop, setDrop);
+        _thumbnails = new Thumbnails(findFfmpeg);
         InitializeComponent();
-        Warning.Visibility = _encoder is null ? Visibility.Visible : Visibility.Collapsed;
-        List.ItemsSource = _rows;
+        List.ItemsSource = queue.Jobs;
 
-        SettingsButton.Click += (_, _) => SettingsRequested?.Invoke();
-        CancelButton.Click += (_, _) => CancelAll();
-        DragEnter += OnDrag;
-        DragOver += OnDrag;
+        var presets = new ContextMenu { PlacementTarget = PresetChip, Placement = PlacementMode.Top };
+        presets.Resources[SystemParameters.MenuPopupAnimationKey] = PopupAnimation.Fade;
+        void Choose(Verb verb)
+        {
+            PresetText.Text = $"{verb.Name} · {verb.Codec}";
+            System.Windows.Automation.AutomationProperties.SetName(PresetChip, "Preset: " + PresetText.Text);
+            foreach (MenuItem item in presets.Items) item.IsChecked = (Verb)item.Tag == verb;
+        }
+        foreach (var verb in Verbs.All)
+        {
+            var item = new MenuItem { Header = $"{verb.Name} · {verb.Codec}", Tag = verb };
+            item.Click += (_, _) =>
+            {
+                Choose(verb);
+                presetChosen(verb.Preset);
+            };
+            presets.Items.Add(item);
+        }
+        Choose(Verbs.All.FirstOrDefault(v => v.Preset == preset) ?? Verbs.All[0]);
+        PresetChip.Click += (_, _) => presets.IsOpen = true;
+
+        SettingsButton.Click += (_, _) => openSettings(null);
+        ComponentsButton.Click += (_, _) => openSettings(SettingsPage.Components);
+        StopButton.Click += (_, _) => queue.CancelAll();
+        ClearButton.Click += (_, _) => queue.ClearFinished();
+        Microsoft.Win32.OpenFileDialog VideoDialog(string title, bool multiselect) => new()
+        {
+            Title = title,
+            Multiselect = multiselect,
+            Filter = $"Videos|{string.Join(';', ShellMenu.Extensions.Append(".ts").Select(extension => "*" + extension))}|All files|*.*",
+        };
+        AddButton.Click += (_, _) =>
+        {
+            var dialog = VideoDialog("Add videos", true);
+            if (dialog.ShowDialog(this) == true) add(dialog.FileNames);
+        };
+        CutButton.Click += (_, _) =>
+        {
+            var dialog = VideoDialog("Choose a video to cut", false);
+            if (dialog.ShowDialog(this) == true) openCut(dialog.FileName, null);
+        };
+        DropEncode.Click += (_, _) => Dropped(SingleDrop.Encode);
+        DropCut.Click += (_, _) => Dropped(SingleDrop.Cut);
+        DropMenu.Opened += (_, _) =>
+        {
+            DropDim.Visibility = Visibility.Visible;
+            DropEncode.Focus();
+        };
+        DropMenu.Closed += (_, _) => DropDim.Visibility = Visibility.Collapsed;
+        DropMenu.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) DropMenu.IsOpen = false;
+        };
+
+        DragEnter += (_, e) =>
+        {
+            CheckTools(); // it may have been installed meanwhile
+            OnDrag(e);
+        };
+        DragOver += (_, e) => OnDrag(e);
         DragLeave += (_, _) => DragHighlight.Visibility = Visibility.Collapsed;
         Drop += (_, e) =>
         {
             DragHighlight.Visibility = Visibility.Collapsed;
-            if (_encoder is not null && e.Data.GetData(DataFormats.FileDrop) is string[] files)
-                TryAdd(null, files);
+            CheckTools();
+            if (!_canEncode || e.Data.GetData(DataFormats.FileDrop) is not string[] files) return;
+            // One file (not a folder) may be cut first: by the setting, or asked once.
+            if (files.Length != 1 || Directory.Exists(files[0]) || _getDrop() == SingleDrop.Encode) add(files);
+            else if (_getDrop() == SingleDrop.Cut) openCut(files[0], null);
+            else AskDrop(files[0], e.GetPosition(Root));
         };
-    }
+        Activated += (_, _) => CheckTools();
 
-    public event Action? SettingsRequested;
-    public event Action? QueueChanged;
-    public event Action<JobRow>? JobFailed;
-    public event Action? QueueFinished;
-    public event Action? ExitReady;
-
-    /// <summary>Canceled as soon as the app is exiting: no more files are taken.</summary>
-    public CancellationToken ClosingToken => _closingSource.Token;
-
-    public bool Busy => _running || _asking;
-    public int Finished { get; private set; }
-    public int Total { get; private set; }
-    public int Done { get; private set; }
-    public int Failed { get; private set; }
-    public string? CurrentName => _current?.Row.Name;
-    public double Fraction => QueueProgress.Fraction(Finished, Total, _percent);
-
-    /// <summary>False: not taken, try again.</summary>
-    public bool TryAdd(Preset? preset, IReadOnlyList<string> files)
-    {
-        // Refused while "Stop and exit?" is open: its answer could throw the files away.
-        if (_closing || _asking) return false;
-        if (files.Count == 0) return true;
-        var chosen = preset ?? (Preset)PresetBox.SelectedIndex;
-        if (!_running) Finished = Total = Done = Failed = 0;
-
-        foreach (var path in files)
+        // Right-click, Shift+F10 and the menu key; the row's "…" button opens the same menu.
+        List.ContextMenu = new ContextMenu();
+        List.ContextMenuOpening += (_, e) =>
         {
-            var duplicate = _pending.Append(_current).Any(job =>
-                job is not null && job.Preset == chosen && string.Equals(job.Path, path, StringComparison.OrdinalIgnoreCase));
-            if (duplicate) continue;
-
-            var row = new JobRow(path, chosen);
-            _rows.Add(row);
-            Empty.Visibility = Visibility.Collapsed;
-            Queue.Visibility = Visibility.Visible;
-            if (_encoder is null)
-            {
-                row.Set(RowState.Failed, "Failed: ffmpeg not found");
-                Failed++;
-                QueueChanged?.Invoke();
-                JobFailed?.Invoke(row);
-                continue;
-            }
-            _pending.Enqueue(new Job(path, chosen, row));
-            Total++;
-        }
-
-        if (!_running && _pending.Count > 0) RunQueue();
-        else Refresh();
-        return true;
-    }
-
-    /// <summary>Exit from the tray. ExitReady follows, once nothing is left to clean up.</summary>
-    public void RequestExit()
-    {
-        if (_closing || _asking) return;
-        if (_running)
+            if ((e.OriginalSource as FrameworkElement)?.DataContext is Job job) Fill(List.ContextMenu, job);
+            else if (List.SelectedItem is Job selected) Fill(List.ContextMenu, selected);
+            else e.Handled = true;
+        };
+        List.KeyDown += (_, e) =>
         {
-            _asking = true;
-            const string question = "Stop and exit?";
-            var answer = IsVisible
-                ? MessageBox.Show(this, question, Title, MessageBoxButton.YesNo, MessageBoxImage.Question)
-                : MessageBox.Show(question, Title, MessageBoxButton.YesNo, MessageBoxImage.Question);
-            _asking = false;
-            if (answer != MessageBoxResult.Yes)
-            {
-                Refresh(); // the queue may have finished while the question was open
-                return;
-            }
-            if (_running)
-            {
-                StopReceiving();
-                CancelAll(); // RunQueue raises ExitReady once the partial file is gone
-                return;
-            }
-        }
-        StopReceiving();
-        ExitReady?.Invoke();
-    }
+            if (e.Key == Key.Delete && List.SelectedItem is Job job) CancelOrRemove(job);
+        };
 
-    /// <summary>Windows is shutting down: stop ffmpeg and give the partial file a moment to be deleted.</summary>
-    public void Abort()
-    {
-        var running = _running;
-        StopReceiving();
-        if (!running) return;
-        CancelAll();
-        _encoding.Wait(3000);
-    }
-
-    public void StopReceiving()
-    {
-        _closing = true;
-        _closingSource.Cancel();
-    }
-
-    private async void RunQueue()
-    {
-        _running = true;
-        while (_pending.TryDequeue(out var job))
+        queue.Changed += Refresh;
+        Closed += (_, _) =>
         {
-            _current = job;
-            _cancel = new CancellationTokenSource();
-            var token = _cancel.Token;
-            _percent = 0;
-            job.Row.Set(RowState.Encoding, "Encoding 0%");
-            List.ScrollIntoView(job.Row);
-            Refresh();
-
-            var progress = new Progress<double>(percent =>
-            {
-                if (_current != job) return; // late report
-                _percent = percent;
-                job.Row.Set(RowState.Encoding, $"Encoding {percent:0}%", percent: percent);
-                Refresh();
-            });
-            var encoding = Task.Run(() => _encoder!.RunAsync(job.Path, job.Preset, progress, token));
-            _encoding = encoding;
-            var (outcome, message) = await encoding;
-
-            _current = null;
-            _percent = 0;
-            Finished++;
-            var detail = message.Length > 0 ? message : null;
-            switch (outcome)
-            {
-                case Outcome.Done:
-                    Done++;
-                    job.Row.Set(RowState.Done, "Done: " + Path.GetFileName(message), detail);
-                    break;
-                case Outcome.Canceled:
-                    job.Row.Set(RowState.Canceled, "Canceled", detail);
-                    break;
-                default:
-                    Failed++;
-                    job.Row.Set(RowState.Failed, $"{outcome}: {message.ReplaceLineEndings(" ")}", detail);
-                    Refresh();
-                    JobFailed?.Invoke(job.Row);
-                    break;
-            }
-        }
-        _running = false;
+            queue.Changed -= Refresh; // or the queue would keep the window alive
+            _thumbnails.Dispose();
+        };
+        CheckTools();
         Refresh();
-        if (_closing) ExitReady?.Invoke();
-        else QueueFinished?.Invoke();
     }
 
-    private void CancelAll()
+    private string _dropped = "";
+
+    // The flyout opens at the drop point, kept inside the window.
+    private void AskDrop(string file, Point at)
     {
-        while (_pending.TryDequeue(out var job))
-        {
-            job.Row.Set(RowState.Canceled, "Canceled");
-            Finished++;
-        }
-        _cancel.Cancel();
+        _dropped = file;
+        DropName.Text = Path.GetFileName(file) + " · 1 video";
+        DropEncodeHint.Text = $"{PresetText.Text} · straight to the queue";
+        DropAlways.IsChecked = false;
+        DropMenu.HorizontalOffset = Math.Max(0, Math.Min(at.X - 150, Root.ActualWidth - 332));
+        DropMenu.VerticalOffset = Math.Max(0, Math.Min(at.Y - 40, Root.ActualHeight - 220));
+        DropMenu.IsOpen = true;
+    }
+
+    private void Dropped(SingleDrop choice)
+    {
+        DropMenu.IsOpen = false;
+        if (DropAlways.IsChecked == true) _setDrop(choice);
+        if (choice == SingleDrop.Cut) _openCut(_dropped, null);
+        else _add([_dropped]);
+    }
+
+    private void CheckTools()
+    {
+        _canEncode = _findFfmpeg() is not null;
+        Warning.Visibility = _canEncode ? Visibility.Collapsed : Visibility.Visible;
+        AddButton.IsEnabled = CutButton.IsEnabled = _canEncode;
+        EmptyTitle.Text = _canEncode ? "Drop videos here" : "Nothing to drop yet";
+        EmptyHint.Text = _canEncode ? "or add them with +, or right-click a video in Explorer" : "Install FFmpeg first.";
     }
 
     private void Refresh()
     {
-        CancelButton.IsEnabled = _running;
-        Overall.Visibility = _running ? Visibility.Visible : Visibility.Hidden;
-        if (_current is not null)
-            OverallText.Text = $"{Math.Min(Finished + 1, Total)} of {Total} · {(int)(Fraction * 100)}%";
-        OverallBar.Value = Fraction;
-        QueueChanged?.Invoke();
+        var count = _queue.Jobs.Count;
+        Empty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        List.Visibility = count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        CountText.Text = count == 0 ? ""
+            : (count == 1 ? "1 video" : $"{count} videos") + (_queue.Current is null ? "" : " · 1 encoding");
+        StopButton.IsEnabled = _queue.Busy;
+        ClearButton.IsEnabled = _queue.Jobs.Any(job => job.State is RowState.Done or RowState.Failed or RowState.Canceled);
+        Overall.Visibility = _queue.Busy ? Visibility.Visible : Visibility.Hidden;
+        if (_queue.Current is { } current)
+        {
+            OverallText.Text = $"{Math.Min(_queue.Finished + 1, _queue.Total)} of {_queue.Total}"
+                + (_queue.Eta is { } left ? " · " + QueueProgress.TimeText(left) : "");
+            if (current != _shown) List.ScrollIntoView(_shown = current);
+        }
+        OverallBar.Value = _queue.Fraction;
     }
 
-    private void OnDrag(object sender, DragEventArgs e)
+    private void OnDrag(DragEventArgs e)
     {
-        var accept = _encoder is not null && e.Data.GetDataPresent(DataFormats.FileDrop);
+        var accept = _canEncode && e.Data.GetDataPresent(DataFormats.FileDrop);
         e.Effects = accept ? DragDropEffects.Copy : DragDropEffects.None;
         DragHighlight.Visibility = accept ? Visibility.Visible : Visibility.Collapsed;
         e.Handled = true;
     }
 
-    protected override void OnClosing(CancelEventArgs e)
+    // Both: a new row is loaded, a recycled one only gets another job.
+    private void Picture_Loaded(object sender, RoutedEventArgs e) => ShowPicture((Image)sender);
+    private void Picture_Changed(object sender, DependencyPropertyChangedEventArgs e) => ShowPicture((Image)sender);
+
+    private async void ShowPicture(Image image)
     {
-        // The X only hides to the tray. (While the app shuts down, Cancel is ignored.)
-        e.Cancel = true;
-        Hide();
-        base.OnClosing(e);
+        if (image.DataContext is not Job job) return;
+        image.Source = null;
+        var picture = await _thumbnails.GetAsync(job.FullPath);
+        if (image.DataContext == job) image.Source = picture;
+    }
+
+    private void Primary_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is not Job job) return;
+        if (job.State == RowState.Done) ShowInFolder(job);
+        else if (job.State is RowState.Failed or RowState.Canceled) Retry(job);
+        else CancelOrRemove(job);
+    }
+
+    // The new request replaces this row, unless it has started encoding by then.
+    private void Cut_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is not Job job) return;
+        _openCut(job.FullPath, () =>
+        {
+            if (job.State == RowState.Waiting) _queue.Remove(job);
+        });
+    }
+
+    private void More_Click(object sender, RoutedEventArgs e)
+    {
+        var button = (FrameworkElement)sender;
+        if (button.DataContext is not Job job) return;
+        List.SelectedItem = job; // keeps the row lit, and its button there, while the menu is open
+        // The placement button uses an icon font; menu labels need the queue's text font.
+        var menu = new ContextMenu { PlacementTarget = button, Placement = PlacementMode.Bottom,
+            FontFamily = List.FontFamily, FontSize = List.FontSize };
+        Fill(menu, job);
+        menu.IsOpen = true;
+    }
+
+    private void Fill(ContextMenu menu, Job job)
+    {
+        menu.Items.Clear();
+        void Item(string text, Action click)
+        {
+            var item = new MenuItem { Header = text };
+            item.Click += (_, _) => click();
+            menu.Items.Add(item);
+        }
+        Item("Show in folder", () => ShowInFolder(job));
+        if (job.State == RowState.Done) Item("Open output", () => Open(job));
+        if (job.State is RowState.Failed or RowState.Canceled) Item("Try again", () => Retry(job));
+        Item(job.State is RowState.Waiting or RowState.Encoding ? "Cancel this file" : "Remove from list", () => CancelOrRemove(job));
+    }
+
+    private void CancelOrRemove(Job job)
+    {
+        if (job.State is RowState.Waiting or RowState.Encoding) _queue.Cancel(job);
+        else _queue.Remove(job);
+    }
+
+    private void Retry(Job job)
+    {
+        if (job.State is RowState.Failed or RowState.Canceled && _submit(job.Request)) _queue.Remove(job);
+    }
+
+    // The finished file when there is one, else the source.
+    private static void ShowInFolder(Job job) => Start(new ProcessStartInfo(
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+        $"/select,\"{job.Output ?? job.FullPath}\"")); // explorer's own syntax; a path can't hold a quote
+
+    private static void Open(Job job)
+    {
+        if (job.Output is { } output) Start(new ProcessStartInfo(output) { UseShellExecute = true });
+    }
+
+    private static void Start(ProcessStartInfo start)
+    {
+        try { Process.Start(start)?.Dispose(); }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException)
+        {
+            Log.Write("open", e); // moved or deleted meanwhile, or nothing opens mp4
+            MessageBox.Show(e.Message, "QuickEncode", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 }

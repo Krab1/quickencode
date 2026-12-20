@@ -1,8 +1,6 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
@@ -77,15 +75,6 @@ internal sealed class TrayIcon : IDisposable
         5000, "QuickEncode", text.Length > 255 ? text[..254] + "…" : text,
         warning ? WinForms.ToolTipIcon.Warning : WinForms.ToolTipIcon.Info);
 
-    public static BitmapSource WindowIcon()
-    {
-        using var bitmap = Draw(64, null, false, Accent);
-        var png = new MemoryStream();
-        bitmap.Save(png, ImageFormat.Png);
-        png.Position = 0;
-        return BitmapFrame.Create(png, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-    }
-
     private static Color Accent
     {
         get
@@ -129,9 +118,9 @@ internal sealed class TrayIcon : IDisposable
         }
         else
         {
-            g.FillEllipse(fill, disk);
-            g.FillPolygon(Brushes.White,
-                [new PointF(size * .36f, size * .26f), new PointF(size * .78f, size * .5f), new PointF(size * .36f, size * .74f)]);
+            using var stream = typeof(TrayIcon).Assembly.GetManifestResourceStream("app.ico")!;
+            using var icon = new Icon(stream, size, size);
+            g.DrawIcon(icon, new Rectangle(0, 0, size, size));
         }
 
         if (failed)

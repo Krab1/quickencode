@@ -82,6 +82,9 @@ public sealed class FfmpegArgsTests
     private static ProbeInfo Info(bool tenBit = false, bool hdr = false, params AudioStream[] audio) =>
         new(TimeSpan.FromSeconds(10), 1, tenBit, hdr, audio);
 
+    private static IReadOnlyList<string> Build(Preset p, ProbeInfo info, string input = "i", string output = "o") =>
+        FfmpegArgs.Build(new EncodeRequest(input, p), info, output);
+
     private static string Value(IReadOnlyList<string> args, string key)
     {
         var i = args.ToList().IndexOf(key);
@@ -93,7 +96,7 @@ public sealed class FfmpegArgsTests
     public void InputAndOutputPassedVerbatim_OutputLast()
     {
         const string input = @"C:\a b\it's ünï.mkv", output = @"C:\a b\it's ünï_small.mp4";
-        var args = FfmpegArgs.Build(Preset.Small, Info(), input, output);
+        var args = Build(Preset.Small, Info(), input, output);
         Assert.AreEqual(input, Value(args, "-i"));
         Assert.AreEqual(output, args[^1]);
         Assert.AreEqual(1, args.Count(a => a == output));
@@ -102,7 +105,7 @@ public sealed class FfmpegArgsTests
     [TestMethod]
     public void MapsOnlyVideoAndAudio_SoSubtitlesAndDataAreDropped()
     {
-        var args = FfmpegArgs.Build(Preset.Small, Info(audio: [new(2, "aac", 2), new(4, "dts", 6)]), "i", "o");
+        var args = Build(Preset.Small, Info(audio: [new(2, "aac", 2), new(4, "dts", 6)]));
         var maps = args.Select((a, i) => (a, i)).Where(x => x.a == "-map").Select(x => args[x.i + 1]).ToArray();
         CollectionAssert.AreEqual(new[] { "0:1", "0:2", "0:4" }, maps);
     }
@@ -110,7 +113,7 @@ public sealed class FfmpegArgsTests
     [TestMethod]
     public void Small_IsHevcNvencCq28_8bit()
     {
-        var args = FfmpegArgs.Build(Preset.Small, Info(), "i", "o");
+        var args = Build(Preset.Small, Info());
         Assert.AreEqual("hevc_nvenc", Value(args, "-c:v"));
         Assert.AreEqual("28", Value(args, "-cq"));
         Assert.AreEqual("main", Value(args, "-profile:v"));
@@ -122,7 +125,7 @@ public sealed class FfmpegArgsTests
     [DataRow(true, true)]
     public void Small_KeepsTenBitAndHdrInTenBit(bool tenBit, bool hdr)
     {
-        var args = FfmpegArgs.Build(Preset.Small, Info(tenBit, hdr), "i", "o");
+        var args = Build(Preset.Small, Info(tenBit, hdr));
         Assert.AreEqual("main10", Value(args, "-profile:v"));
         StringAssert.EndsWith(Value(args, "-vf"), "format=p010le");
         Assert.DoesNotContain("tonemap", Value(args, "-vf"));
@@ -142,7 +145,7 @@ public sealed class FfmpegArgsTests
     public void Small_AudioCopyOrAac(string codec, int channels, string expectedCodec, string? bitrate)
     {
         // The stream under test is the second audio output stream, so per-stream indexes are checked too.
-        var args = FfmpegArgs.Build(Preset.Small, Info(audio: [new(1, "aac", 2), new(2, codec, channels)]), "i", "o");
+        var args = Build(Preset.Small, Info(audio: [new(1, "aac", 2), new(2, codec, channels)]));
         Assert.AreEqual("copy", Value(args, "-c:a:0"));
         Assert.AreEqual(expectedCodec, Value(args, "-c:a:1"));
         if (bitrate is null) Assert.DoesNotContain("-b:a:1", args.ToList());
@@ -154,7 +157,7 @@ public sealed class FfmpegArgsTests
     [DataRow(true, false)]
     public void Compatible_H264Yuv420pStereoAacFaststart_NoToneMapForSdr(bool tenBit, bool hdr)
     {
-        var args = FfmpegArgs.Build(Preset.Compatible, Info(tenBit, hdr, new AudioStream(1, "dts", 6)), "i", "o");
+        var args = Build(Preset.Compatible, Info(tenBit, hdr, new AudioStream(1, "dts", 6)));
         Assert.AreEqual("h264_nvenc", Value(args, "-c:v"));
         Assert.AreEqual("aac", Value(args, "-c:a"));
         Assert.AreEqual("2", Value(args, "-ac"));
@@ -168,7 +171,7 @@ public sealed class FfmpegArgsTests
     [TestMethod]
     public void Compatible_Hdr_ToneMapsToBt709BeforeYuv420p()
     {
-        var args = FfmpegArgs.Build(Preset.Compatible, Info(true, true), "i", "o");
+        var args = Build(Preset.Compatible, Info(true, true));
         var vf = Value(args, "-vf");
         Assert.IsLessThan(vf.LastIndexOf("format=yuv420p", StringComparison.Ordinal), vf.IndexOf("tonemap=", StringComparison.Ordinal));
         Assert.AreEqual("bt709", Value(args, "-color_trc"));
@@ -255,7 +258,7 @@ public sealed class CliTests
     [DataRow("Compatible", Preset.Compatible)]
     public void PresetAndPath(string value, Preset expected)
     {
-        var (preset, files) = Cli.Parse(["--preset", value, @"C:\a b\it's ü.mkv"]);
+        var (preset, _, files) = Cli.Parse(["--preset", value, @"C:\a b\it's ü.mkv"]);
         Assert.AreEqual(expected, preset);
         CollectionAssert.AreEqual(new[] { @"C:\a b\it's ü.mkv" }, files);
     }
@@ -263,7 +266,7 @@ public sealed class CliTests
     [TestMethod]
     public void NoPreset_AllFiles()
     {
-        var (preset, files) = Cli.Parse(["a.mkv", "b.mp4"]);
+        var (preset, _, files) = Cli.Parse(["a.mkv", "b.mp4"]);
         Assert.IsNull(preset);
         CollectionAssert.AreEqual(new[] { "a.mkv", "b.mp4" }, files);
     }
@@ -271,7 +274,7 @@ public sealed class CliTests
     [TestMethod]
     public void UnknownPresetValue_IsConsumedNotAFile()
     {
-        var (preset, files) = Cli.Parse(["--preset", "huge", "a.mkv"]);
+        var (preset, _, files) = Cli.Parse(["--preset", "huge", "a.mkv"]);
         Assert.IsNull(preset);
         CollectionAssert.AreEqual(new[] { "a.mkv" }, files);
     }
@@ -279,7 +282,7 @@ public sealed class CliTests
     [TestMethod]
     public void DanglingPreset_Ignored()
     {
-        var (preset, files) = Cli.Parse(["a.mkv", "--preset"]);
+        var (preset, _, files) = Cli.Parse(["a.mkv", "--preset"]);
         Assert.IsNull(preset);
         CollectionAssert.AreEqual(new[] { "a.mkv" }, files);
     }

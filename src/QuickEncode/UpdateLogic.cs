@@ -37,6 +37,7 @@ public static class UpdateLogic
         }
         catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException)
         {
+            Log.Write("release answer", e);
             return null;
         }
     }

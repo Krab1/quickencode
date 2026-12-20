@@ -38,6 +38,16 @@ public sealed class AppLogicTests
     }
 
     [TestMethod]
+    public void SingleDrop_DefaultsToAsk_RoundTripsAsName_AndBadValueFallsBack()
+    {
+        Assert.AreEqual(SingleDrop.Ask, new AppSettings().SingleDrop);
+        var json = SettingsJson.Serialize(new AppSettings { SingleDrop = SingleDrop.Cut });
+        StringAssert.Contains(json, "\"Cut\"");
+        Assert.AreEqual(SingleDrop.Cut, SettingsJson.Parse(json).SingleDrop);
+        Assert.AreEqual(SingleDrop.Ask, SettingsJson.Parse("{\"SingleDrop\":\"Sometimes\"}").SingleDrop);
+    }
+
+    [TestMethod]
     public void Serialize_Parse_RoundTrips()
     {
         var a = new AppSettings { StartWithWindows = true, StartHidden = true, Stealth = true, Theme = AppTheme.Dark, AutoInstallUpdates = true };
